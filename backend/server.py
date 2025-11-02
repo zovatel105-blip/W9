@@ -9165,6 +9165,357 @@ async def upload_story_media(
         raise HTTPException(status_code=500, detail="Failed to get story viewers")
 
 # Incluir el router en la aplicación
+
+# ==================== VIDEO EDITOR ENDPOINTS ====================
+import ffmpeg
+import base64
+import tempfile
+import shutil
+from PIL import Image, ImageDraw, ImageFont
+import subprocess
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+
+# Thread pool for video processing
+video_executor = ThreadPoolExecutor(max_workers=2)
+
+@app.post("/api/video/generate-thumbnails")
+async def generate_video_thumbnails(request: Request):
+    """Generate thumbnails from a video for the timeline"""
+    try:
+        data = await request.json()
+        video_base64 = data.get('video')
+        thumbnail_count = data.get('count', 10)
+        
+        if not video_base64:
+            raise HTTPException(status_code=400, detail="Video data is required")
+        
+        # Decode base64 video
+        if 'base64,' in video_base64:
+            video_base64 = video_base64.split('base64,')[1]
+        
+        video_data = base64.b64decode(video_base64)
+        
+        # Create temp files
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.mp4') as temp_video:
+            temp_video.write(video_data)
+            temp_video_path = temp_video.name
+        
+        thumbnails = []
+        
+        try:
+            # Get video duration
+            probe = ffmpeg.probe(temp_video_path)
+            duration = float(probe['streams'][0]['duration'])
+            
+            # Generate thumbnails at intervals
+            interval = duration / thumbnail_count
+            
+            for i in range(thumbnail_count):
+                timestamp = i * interval
+                
+                with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as temp_thumb:
+                    temp_thumb_path = temp_thumb.name
+                
+                try:
+                    # Extract frame at timestamp
+                    (
+                        ffmpeg
+                        .input(temp_video_path, ss=timestamp)
+                        .filter('scale', 120, -1)
+                        .output(temp_thumb_path, vframes=1, format='image2', vcodec='mjpeg')
+                        .overwrite_output()
+                        .run(capture_stdout=True, capture_stderr=True, quiet=True)
+                    )
+                    
+                    # Read and encode thumbnail
+                    with open(temp_thumb_path, 'rb') as f:
+                        thumb_data = base64.b64encode(f.read()).decode()
+                        thumbnails.append({
+                            'timestamp': timestamp,
+                            'data': f'data:image/jpeg;base64,{thumb_data}'
+                        })
+                    
+                except Exception as e:
+                    logger.error(f"Error generating thumbnail {i}: {str(e)}")
+                finally:
+                    if os.path.exists(temp_thumb_path):
+                        os.unlink(temp_thumb_path)
+            
+        finally:
+            if os.path.exists(temp_video_path):
+                os.unlink(temp_video_path)
+        
+        return {
+            "thumbnails": thumbnails,
+            "duration": duration
+        }
+        
+    except Exception as e:
+        logger.error(f"Error generating thumbnails: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to generate thumbnails: {str(e)}")
+
+
+@app.post("/api/video/edit")
+async def edit_video(request: Request):
+    """Process video with edits (trim, text, filters, speed, etc.)"""
+    try:
+        data = await request.json()
+        video_base64 = data.get('video')
+        edits = data.get('edits', {})
+        
+        if not video_base64:
+            raise HTTPException(status_code=400, detail="Video data is required")
+        
+        logger.info(f"🎬 Processing video edit request with edits: {edits.keys()}")
+        
+        # Decode base64 video
+        if 'base64,' in video_base64:
+            video_base64 = video_base64.split('base64,')[1]
+        
+        video_data = base64.b64decode(video_base64)
+        
+        # Create temp directory for processing
+        temp_dir = tempfile.mkdtemp()
+        
+        try:
+            # Save input video
+            input_path = os.path.join(temp_dir, 'input.mp4')
+            with open(input_path, 'wb') as f:
+                f.write(video_data)
+            
+            # Process video with FFmpeg
+            output_path = os.path.join(temp_dir, 'output.mp4')
+            
+            # Build FFmpeg command based on edits
+            stream = ffmpeg.input(input_path)
+            
+            # 1. TRIM VIDEO
+            trim_start = edits.get('trim', {}).get('start', 0)
+            trim_end = edits.get('trim', {}).get('end')
+            
+            if trim_end:
+                duration = trim_end - trim_start
+                stream = ffmpeg.input(input_path, ss=trim_start, t=duration)
+            elif trim_start > 0:
+                stream = ffmpeg.input(input_path, ss=trim_start)
+            
+            video = stream.video
+            audio = stream.audio
+            
+            # 2. APPLY FILTERS
+            filters_applied = []
+            filter_config = edits.get('filters', {})
+            
+            if filter_config.get('brightness'):
+                brightness = filter_config['brightness']
+                filters_applied.append(f'eq=brightness={brightness}')
+            
+            if filter_config.get('contrast'):
+                contrast = filter_config['contrast']
+                filters_applied.append(f'eq=contrast={contrast}')
+            
+            if filter_config.get('saturation'):
+                saturation = filter_config['saturation']
+                filters_applied.append(f'eq=saturation={saturation}')
+            
+            if filter_config.get('grayscale'):
+                filters_applied.append('hue=s=0')
+            
+            if filter_config.get('blur'):
+                blur = filter_config['blur']
+                filters_applied.append(f'boxblur={blur}:{blur}')
+            
+            # 3. SPEED ADJUSTMENT
+            speed = edits.get('speed', 1.0)
+            if speed != 1.0:
+                # Adjust video speed
+                video_speed = 1.0 / speed
+                filters_applied.append(f'setpts={video_speed}*PTS')
+                
+                # Adjust audio speed (atempo only supports 0.5-2.0 range)
+                if 0.5 <= speed <= 2.0:
+                    audio = audio.filter('atempo', speed)
+                else:
+                    # For speed outside range, chain multiple atempo filters
+                    current_speed = speed
+                    while current_speed > 2.0:
+                        audio = audio.filter('atempo', 2.0)
+                        current_speed /= 2.0
+                    while current_speed < 0.5:
+                        audio = audio.filter('atempo', 0.5)
+                        current_speed /= 0.5
+                    if current_speed != 1.0:
+                        audio = audio.filter('atempo', current_speed)
+            
+            # Apply all video filters
+            if filters_applied:
+                filter_str = ','.join(filters_applied)
+                video = video.filter_('split').filter_('_', filter_str).filter_('scale', 'iw', 'ih')
+            
+            # 4. TEXT OVERLAYS (will be added as overlay images)
+            text_overlays = edits.get('textOverlays', [])
+            if text_overlays:
+                # Create overlay images for text
+                overlay_paths = []
+                for idx, text_config in enumerate(text_overlays):
+                    overlay_path = await create_text_overlay_image(
+                        temp_dir,
+                        idx,
+                        text_config
+                    )
+                    if overlay_path:
+                        overlay_paths.append((overlay_path, text_config))
+                
+                # Apply overlays to video
+                for overlay_path, text_config in overlay_paths:
+                    overlay = ffmpeg.input(overlay_path)
+                    x = text_config.get('x', 0)
+                    y = text_config.get('y', 0)
+                    video = ffmpeg.overlay(video, overlay, x=x, y=y)
+            
+            # 5. STICKER OVERLAYS
+            sticker_overlays = edits.get('stickerOverlays', [])
+            if sticker_overlays:
+                for sticker_config in sticker_overlays:
+                    if sticker_config.get('image'):
+                        sticker_path = await create_sticker_overlay(
+                            temp_dir,
+                            sticker_config
+                        )
+                        if sticker_path:
+                            overlay = ffmpeg.input(sticker_path)
+                            x = sticker_config.get('x', 0)
+                            y = sticker_config.get('y', 0)
+                            video = ffmpeg.overlay(video, overlay, x=x, y=y)
+            
+            # Output final video
+            output_args = {
+                'vcodec': 'libx264',
+                'acodec': 'aac',
+                'video_bitrate': '2M',
+                'audio_bitrate': '128k',
+                'preset': 'medium',
+                'movflags': 'faststart'
+            }
+            
+            # Check if we need to replace audio
+            audio_replacement = edits.get('audioReplacement')
+            if audio_replacement and audio_replacement.get('enabled'):
+                # TODO: Implement audio replacement
+                logger.info("Audio replacement requested but not yet implemented")
+            
+            output = ffmpeg.output(video, audio, output_path, **output_args)
+            
+            # Run FFmpeg
+            logger.info("🎬 Starting FFmpeg processing...")
+            ffmpeg.run(output, overwrite_output=True, capture_stdout=True, capture_stderr=True)
+            
+            # Read processed video
+            with open(output_path, 'rb') as f:
+                processed_video = f.read()
+            
+            # Encode to base64
+            processed_base64 = base64.b64encode(processed_video).decode()
+            
+            # Generate thumbnail for the processed video
+            thumb_path = os.path.join(temp_dir, 'thumb.jpg')
+            (
+                ffmpeg
+                .input(output_path, ss=0.1)
+                .filter('scale', 320, -1)
+                .output(thumb_path, vframes=1, format='image2', vcodec='mjpeg')
+                .overwrite_output()
+                .run(capture_stdout=True, capture_stderr=True, quiet=True)
+            )
+            
+            with open(thumb_path, 'rb') as f:
+                thumb_data = base64.b64encode(f.read()).decode()
+            
+            logger.info("✅ Video processing completed successfully")
+            
+            return {
+                "video": f'data:video/mp4;base64,{processed_base64}',
+                "thumbnail": f'data:image/jpeg;base64,{thumb_data}',
+                "success": True
+            }
+            
+        finally:
+            # Cleanup temp directory
+            if os.path.exists(temp_dir):
+                shutil.rmtree(temp_dir)
+        
+    except Exception as e:
+        logger.error(f"❌ Error editing video: {str(e)}")
+        logger.error(f"Error details: {type(e).__name__}: {str(e)}")
+        raise HTTPException(status_code=500, detail=f"Failed to edit video: {str(e)}")
+
+
+async def create_text_overlay_image(temp_dir, idx, text_config):
+    """Create a transparent PNG with text for overlay"""
+    try:
+        text = text_config.get('text', '')
+        font_size = text_config.get('fontSize', 32)
+        color = text_config.get('color', '#FFFFFF')
+        
+        # Convert hex color to RGB
+        color_rgb = tuple(int(color.lstrip('#')[i:i+2], 16) for i in (0, 2, 4))
+        
+        # Create image with transparency
+        # Estimate size based on text length
+        img_width = len(text) * font_size + 100
+        img_height = font_size * 2
+        
+        img = Image.new('RGBA', (img_width, img_height), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        
+        # Try to use a better font, fallback to default
+        try:
+            font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", font_size)
+        except:
+            font = ImageFont.load_default()
+        
+        # Draw text with shadow for better visibility
+        shadow_color = (0, 0, 0, 180)
+        for offset in [(2, 2), (-2, 2), (2, -2), (-2, -2)]:
+            draw.text((50 + offset[0], font_size//2 + offset[1]), text, font=font, fill=shadow_color)
+        
+        # Draw main text
+        draw.text((50, font_size//2), text, font=font, fill=color_rgb + (255,))
+        
+        # Save as PNG
+        overlay_path = os.path.join(temp_dir, f'text_overlay_{idx}.png')
+        img.save(overlay_path, 'PNG')
+        
+        return overlay_path
+        
+    except Exception as e:
+        logger.error(f"Error creating text overlay: {str(e)}")
+        return None
+
+
+async def create_sticker_overlay(temp_dir, sticker_config):
+    """Create sticker overlay from base64 image"""
+    try:
+        image_data = sticker_config.get('image', '')
+        
+        if 'base64,' in image_data:
+            image_data = image_data.split('base64,')[1]
+        
+        img_bytes = base64.b64decode(image_data)
+        
+        sticker_path = os.path.join(temp_dir, f'sticker_{sticker_config.get("id", "0")}.png')
+        
+        with open(sticker_path, 'wb') as f:
+            f.write(img_bytes)
+        
+        return sticker_path
+        
+    except Exception as e:
+        logger.error(f"Error creating sticker overlay: {str(e)}")
+        return None
+
+
 app.include_router(api_router)
 
 if __name__ == "__main__":
