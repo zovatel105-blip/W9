@@ -9,6 +9,7 @@ import UserMentionInput from '../components/UserMentionInput';
 import { fileToBase64 } from '../services/mockData';
 import pollService from '../services/pollService';
 import InlineCrop from '../components/InlineCrop';
+import VideoEditor from '../components/VideoEditor';
 import config from '../config/config';
 
 // Layout Icon Components - Estilo minimalista con fondo transparente difuminado
