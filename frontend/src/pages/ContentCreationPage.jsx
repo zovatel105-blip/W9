@@ -287,6 +287,22 @@ const LayoutPreview = ({ layout, options = [], title, selectedMusic, onImageUplo
                                 <Video className="w-8 h-8 text-gray-900 ml-1" />
                               </div>
                             </div>
+                            
+                            {/* Edit Video Button */}
+                            <button
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setVideoToEdit({
+                                  ...option.media,
+                                  slotIndex
+                                });
+                                setShowVideoEditor(true);
+                              }}
+                              className="absolute bottom-4 right-4 bg-blue-500 text-white px-4 py-2 rounded-lg font-medium flex items-center gap-2 hover:bg-blue-600 transition-colors shadow-lg z-30"
+                            >
+                              <Edit3 className="w-4 h-4" />
+                              Editar video
+                            </button>
                           </div>
                         ) : (
                           <InlineCrop
