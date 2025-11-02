@@ -978,6 +978,24 @@ const ContentCreationPage = () => {
     updateOption(slotIndex, 'media', null);
   };
 
+  // Video Editor Handlers
+  const handleVideoEditorSave = (editedVideo) => {
+    if (videoToEdit && videoToEdit.slotIndex !== undefined) {
+      updateOption(videoToEdit.slotIndex, 'media', editedVideo);
+      toast({
+        title: "✅ Video editado",
+        description: "El video se ha guardado con las ediciones aplicadas",
+      });
+    }
+    setShowVideoEditor(false);
+    setVideoToEdit(null);
+  };
+
+  const handleVideoEditorCancel = () => {
+    setShowVideoEditor(false);
+    setVideoToEdit(null);
+  };
+
   const handleCreate = async () => {
     // Validate authentication
     if (!isAuthenticated) {
