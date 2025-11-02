@@ -1261,6 +1261,15 @@ const ContentCreationPage = () => {
         </div>
       )}
 
+      {/* Video Editor Modal */}
+      {showVideoEditor && videoToEdit && (
+        <VideoEditor
+          videoData={videoToEdit}
+          onSave={handleVideoEditorSave}
+          onCancel={handleVideoEditorCancel}
+        />
+      )}
+
       {/* Hidden File Input */}
       <input
         ref={fileInputRef}
