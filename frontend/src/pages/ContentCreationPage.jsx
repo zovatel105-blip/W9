@@ -629,6 +629,8 @@ const ContentCreationPage = () => {
   const [isLoading, setIsLoading] = useState(false);
   const [previewMode, setPreviewMode] = useState(false); // New state for fullscreen preview
   const [cropActiveSlot, setCropActiveSlot] = useState(null); // Which slot is in crop mode
+  const [showVideoEditor, setShowVideoEditor] = useState(false); // Video editor modal
+  const [videoToEdit, setVideoToEdit] = useState(null); // Current video being edited
 
   // Initialize with pre-selected audio if provided
   useEffect(() => {
